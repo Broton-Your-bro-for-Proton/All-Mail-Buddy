@@ -39,7 +39,10 @@ export async function targets(cap, { esr, beta } = {}) {
   }
   const { releases } = await get("thunderbird.json");
   const parts = v => v.split(".").map(Number);
+  // Release-channel builds only: the list also holds ESR builds without the
+  // esr suffix, which archive.mozilla.org has under another name.
   const release = Object.values(releases)
+    .filter(r => ["major", "stability"].includes(r.category))
     .map(r => r.version)
     .filter(v => /^\d+\.\d+(\.\d+)?$/.test(v) && major(v) <= cap)
     .sort((a, b) => {
@@ -61,7 +64,7 @@ export function output(values) {
   console.log(lines.trim());
 }
 
-if (import.meta.url == pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url == pathToFileURL(process.argv[1]).href) {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "src", "manifest.json"), "utf8"));
   output(await targets(major(manifest.browser_specific_settings.gecko.strict_max_version)));
 }
