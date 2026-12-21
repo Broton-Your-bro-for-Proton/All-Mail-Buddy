@@ -1,7 +1,8 @@
 // Checks Mozilla's version list for a Thunderbird release above the add-on's
 // strict_max_version. If one exists, raises the cap to that major version,
-// bumps the add-on's patch version and prints the versions to test against
-// as GitHub Actions outputs. Prints nothing when there is nothing new.
+// bumps the add-on's patch version, brings the tested versions in the README
+// up to date and prints the versions to test against as GitHub Actions
+// outputs. Prints nothing when there is nothing new.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +10,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifestFile = path.join(root, "src", "manifest.json");
 const packageFile = path.join(root, "package.json");
+const readmeFile = path.join(root, "README.md");
 
 const versions = await (await fetch("https://product-details.mozilla.org/1.0/thunderbird_versions.json")).json();
 const latest = versions.LATEST_THUNDERBIRD_VERSION;
@@ -33,6 +35,16 @@ fs.writeFileSync(
   )
 );
 fs.writeFileSync(packageFile, setVersion(fs.readFileSync(packageFile, "utf8")));
+fs.writeFileSync(
+  readmeFile,
+  fs
+    .readFileSync(readmeFile, "utf8")
+    .replace(/(badge\/Thunderbird-\d+%20to%20)\d+/, `$1${major(latest)}`)
+    .replace(
+      /(Built and tested against Thunderbird )\S+ ESR and \S+\./,
+      `$1${esr.replace(/esr$/, "")} ESR and ${latest}.`
+    )
+);
 
 const out = { latest, esr, major: major(latest), version: manifest.version };
 const lines = Object.entries(out).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";

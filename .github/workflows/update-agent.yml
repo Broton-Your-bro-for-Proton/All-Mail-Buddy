@@ -1,8 +1,9 @@
 name: update-agent
 
 # Runs a coding agent once a day when something waits: a candidate PR from
-# thunderbird-update, a failed thunderbird-update run, or a version on main
-# without a release. The agent repairs and releases through release.yml.
+# thunderbird-update, a failed thunderbird-update run, a version on main
+# without a release, or a released Thunderbird above strict_max_version
+# without a candidate. The agent repairs and releases through release.yml.
 # Uses the CLAUDE_CODE_OAUTH_TOKEN secret. Pause with UPDATE_AGENT=false.
 # When it cannot finish, the run ends red with "Needs the owner."
 
@@ -44,14 +45,25 @@ jobs:
           busy="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow thunderbird-update.yml --limit 5 \
             --json status --jq '[.[] | select(.status != "completed")] | length')"
           if [[ "${busy}" == 0 ]]; then
-            add 'Candidate ready' "$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
-              --json url,headRefName --jq '.[] | select(.headRefName | startswith("automation/thunderbird-")) | .url')"
+            candidates="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+              --json url,headRefName,isCrossRepository,author \
+              --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | startswith("automation/thunderbird-"))) | .url')"
+            add 'Candidate ready' "${candidates}"
             add 'Failed run' "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow thunderbird-update.yml --branch main \
               --limit 1 --json status,conclusion,url \
               --jq '.[] | select(.status == "completed" and .conclusion != "success") | .url')"
-            version="$(gh api "repos/${GITHUB_REPOSITORY}/contents/src/manifest.json" --jq '.content' | base64 -d | jq -r .version)"
+            manifest="$(gh api "repos/${GITHUB_REPOSITORY}/contents/src/manifest.json" --jq '.content' | base64 -d)"
+            version="$(jq -r .version <<< "${manifest}")"
             if ! gh release view "v${version}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               report+="Unreleased version: ${version} is on main without a release"$'\n'
+            fi
+            # The outcome itself, whatever the intake runs reported: a released
+            # Thunderbird the add-on refuses to run on, with no candidate open.
+            cap="$(jq -r .browser_specific_settings.gecko.strict_max_version <<< "${manifest}")"
+            latest="$(curl -fsS https://product-details.mozilla.org/1.0/thunderbird_versions.json | jq -er .LATEST_THUNDERBIRD_VERSION)"
+            [[ "${latest}" =~ ^[0-9]+\. ]] || { echo "Cannot read the Thunderbird versions"; exit 1; }
+            if (( ${latest%%.*} > ${cap%%.*} )) && [[ -z "${candidates}" ]]; then
+              report+="Unsupported Thunderbird: ${latest} is out, the add-on stops at ${cap} and no candidate PR is open"$'\n'
             fi
           fi
           {
@@ -104,17 +116,20 @@ jobs:
             Candidate ready (a PR from automation/thunderbird-<major>, opened by
             thunderbird-update after the e2e suite passed against the new
             Thunderbird and the current ESR):
-            1. The PR must change only src/manifest.json, package.json and
-               updates.json. Find its run through the run id in the PR body.
+            1. The PR must change only src/manifest.json, package.json,
+               updates.json and README.md. Find its run through the run id in
+               the PR body.
             2. Read the Thunderbird release notes of the new version for changes
                to the mail front end, the folder pane, the thread pane, the quick
                filter bar, message moves and deletes, and Experiment APIs. When
                they announce a change the e2e suite does not cover, add that check
                first as described under "Failed run".
-            3. gh workflow run release.yml -f pr=<number> -f run_id=<run id> and
+            3. The PR needs a green ci run on its branch. When there is none,
+               gh workflow run ci.yml --ref <branch> and wait for it.
+            4. gh workflow run release.yml -f pr=<number> -f run_id=<run id> and
                wait for it. It checks every gate, merges and publishes. Never merge
                a candidate PR yourself.
-            4. Confirm the release v<version> is public and marked latest.
+            5. Confirm the release v<version> is public and marked latest.
             If release.yml stops with "main differs from the candidate", discard
             the candidate.
 
@@ -132,10 +147,18 @@ jobs:
             Fix it with the smallest change on a short-lived branch, and make the
             suite pass against the new release and against the current ESR
             (product-details.mozilla.org/1.0/thunderbird_versions.json), plus
-            npm test. Open a PR and merge it with gh pr merge --squash
+            npm test. Open a PR, gh workflow run ci.yml --ref <branch>, wait for
+            it to pass and merge the PR with gh pr merge --squash
             --delete-branch --match-head-commit <sha>. Then discard the leftover
             candidate so a fresh one is built on the fix. Never remove or weaken
             a check to make a run pass.
+
+            Unsupported Thunderbird (a released Thunderbird is above
+            strict_max_version and no candidate PR is open): gh workflow run
+            thunderbird-update.yml and wait for it. When it opened a candidate
+            PR, handle it as under "Candidate ready" in this run. When it
+            failed, handle it as under "Failed run". When it ended green
+            without a candidate PR, write the item to $RUNNER_TEMP/needs-owner.
 
             Unreleased version (main carries a version with no release): if a
             merged candidate PR and its run exist, rerun release.yml with the same
@@ -164,5 +187,42 @@ jobs:
         run: |
           if [[ -s "$RUNNER_TEMP/needs-owner" ]]; then
             echo "Needs the owner."
+            exit 1
+          fi
+
+  # The outcome, whatever the agent concluded: no candidate left open, every
+  # version on main released, no released Thunderbird above the cap. Red here
+  # reaches the owner like a stop.
+  verify:
+    needs: [find, run]
+    if: always() && needs.find.outputs.report != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # required to read the manifest and releases
+      pull-requests: read # required to list candidate PRs
+    steps:
+      - name: Check what still waits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          left=""
+          candidates="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json url,headRefName,isCrossRepository,author \
+            --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | startswith("automation/thunderbird-"))) | .url')"
+          [[ -z "${candidates}" ]] || left+="Candidate still open: ${candidates}"$'\n'
+          manifest="$(gh api "repos/${GITHUB_REPOSITORY}/contents/src/manifest.json" --jq '.content' | base64 -d)"
+          version="$(jq -er .version <<< "${manifest}")"
+          gh release view "v${version}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || left+="Unreleased version: ${version}"$'\n'
+          cap="$(jq -er .browser_specific_settings.gecko.strict_max_version <<< "${manifest}")"
+          latest="$(curl -fsS https://product-details.mozilla.org/1.0/thunderbird_versions.json | jq -er .LATEST_THUNDERBIRD_VERSION)"
+          [[ "${latest}" =~ ^[0-9]+\. ]] || { echo "Cannot read the Thunderbird versions"; exit 1; }
+          if (( ${latest%%.*} > ${cap%%.*} )); then
+            left+="Unsupported Thunderbird: ${latest} is out, the add-on stops at ${cap}"$'\n'
+          fi
+          if [[ -n "${left}" ]]; then
+            printf '%s' "${left}"
             exit 1
           fi

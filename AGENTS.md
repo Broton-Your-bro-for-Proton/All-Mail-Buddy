@@ -32,9 +32,17 @@
 - Protected features: everything the add-on does in All Mail is proven by
   `test/e2e/run.mjs`, run against the new Thunderbird release and the
   current ESR on the exact candidate; `npm test` covers the pure logic.
+- CI: `.github/workflows/ci.yml` runs `npm test` and the e2e suite against
+  the current ESR and the newest release `strict_max_version` allows. Its
+  `check` job is the required status check. A PR opened with the workflow
+  token starts no workflow, so thunderbird-update and the agent start CI
+  with `gh workflow run ci.yml --ref <branch>`; `release.yml` waits for it.
+- A candidate PR changes only `src/manifest.json`, `package.json`,
+  `updates.json` and the tested versions in `README.md`.
 - Agent run: `.github/workflows/update-agent.yml`, daily, only when a
-  candidate, a failed intake run or an unreleased version waits. It repairs
-  add-on code, merges its own fix PRs and releases only through
+  candidate, a failed intake run, an unreleased version or a released
+  Thunderbird above `strict_max_version` without a candidate waits. It
+  repairs add-on code, merges its own fix PRs and releases only through
   `release.yml`.
 - Recovery: run `release.yml` again with the same `pr` and `run_id`.
 - Pause: repository variable `UPDATE_AGENT=false`.

@@ -24,6 +24,7 @@ jobs:
     permissions:
       contents: write # required to push the candidate branch
       pull-requests: write # required to open the candidate PR, never to merge it
+      actions: write # required to start CI on the candidate PR
     defaults:
       run:
         shell: bash
@@ -37,11 +38,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BRANCH: automation/thunderbird-${{ steps.plan.outputs.major }}
         run: |
+          set -euo pipefail
           echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
-          # Repeated runs converge on one candidate per major version.
-          if git ls-remote --exit-code origin "refs/heads/${BRANCH}" > /dev/null; then
+          # Repeated runs converge on one candidate: the open PR from BRANCH.
+          # Anything else under automation/thunderbird-* is a leftover of an
+          # older major or of a run that stopped before opening its PR. It is
+          # removed and the candidate is built again, so a run that cannot
+          # open the PR fails every day instead of turning green.
+          # A candidate is a PR the workflow token opened from this repository;
+          # a fork can name its branch the same.
+          open="$(gh pr list --head "$BRANCH" --state open --json isCrossRepository,author \
+            --jq '[.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions")] | length')"
+          if [[ "$open" != 0 ]]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          for pr in $(gh pr list --state open --limit 100 --json number,headRefName,isCrossRepository,author \
+            --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | startswith("automation/thunderbird-"))) | .number'); do
+            gh pr close "$pr" --delete-branch
+          done
+          git ls-remote --heads origin 'automation/thunderbird-*' | while read -r _ ref; do
+            git push origin --delete "${ref#refs/heads/}"
+          done
       - name: Unit tests
         if: steps.plan.outputs.major != '' && steps.open.outputs.exists != 'true'
         run: npm test
@@ -73,12 +91,17 @@ jobs:
           ESR: ${{ steps.plan.outputs.esr }}
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$BRANCH"
-          git add src/manifest.json package.json updates.json
+          git add src/manifest.json package.json updates.json README.md
           git commit -m "Support Thunderbird ${LATEST%%.*}"
           git push origin "$BRANCH"
+          # A PR opened with the workflow token starts no workflow on its own.
+          # CI starts first: a PR is only left open once everything before it
+          # worked, otherwise the next run rebuilds the branch.
+          gh workflow run ci.yml --ref "$BRANCH"
           gh pr create --base main --head "$BRANCH" \
             --title "Support Thunderbird ${LATEST%%.*}" \
             --body "Raises strict_max_version to ${LATEST%%.*}.* and releases ${VERSION}. The e2e suite passed against Thunderbird ${LATEST} and ${ESR} in run ${GITHUB_RUN_ID}, which holds the tested XPI."
