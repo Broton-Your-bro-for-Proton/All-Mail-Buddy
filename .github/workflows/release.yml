@@ -30,6 +30,7 @@ jobs:
       contents: write # required to merge the candidate and publish the release
       pull-requests: write # required to merge the candidate PR, never to approve it
       actions: read # required to read the tested run and its XPI
+      checks: read # required to wait for CI on the candidate
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ inputs.pr }}
@@ -51,6 +52,10 @@ jobs:
           [[ "$(git rev-parse "$head^")" == "$sha" ]] || { echo "PR $PR was not built by run $RUN_ID"; exit 1; }
           echo "state=$state" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
+      - name: Wait for CI on the candidate
+        if: steps.run.outputs.state == 'OPEN'
+        # Fails when no check ran: thunderbird-update starts CI on the branch.
+        run: gh pr checks "$PR" --watch --fail-fast --interval 30
       - name: Merge the candidate
         if: steps.run.outputs.state == 'OPEN'
         env:

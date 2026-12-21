@@ -1,0 +1,65 @@
+name: CI
+
+# Unit tests and the e2e suite against the current ESR and the newest
+# Thunderbird release the manifest allows. thunderbird-update and the agent
+# run start it with workflow_dispatch on their branches, because a PR opened
+# with the workflow token starts no workflow.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm test
+
+  e2e:
+    name: e2e
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: tb
+        run: node scripts/thunderbird-targets.mjs
+      - name: e2e against the newest supported release
+        env:
+          TB: ${{ steps.tb.outputs.release }}
+        run: node scripts/fetch-thunderbird.mjs "$TB" && node test/e2e/run.mjs ".cache/thunderbird/$TB/core/thunderbird.exe"
+      - name: e2e against the current ESR
+        env:
+          TB: ${{ steps.tb.outputs.esr }}
+        run: node scripts/fetch-thunderbird.mjs "$TB" && node test/e2e/run.mjs ".cache/thunderbird/$TB/core/thunderbird.exe"
+
+  # The only required status check. Add every new job to "needs" and to the
+  # test below, so the ruleset never has to change.
+  check:
+    name: check
+    needs: [test, e2e]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require all jobs to succeed
+        run: test "${{ needs.test.result }}" = "success" && test "${{ needs.e2e.result }}" = "success"
