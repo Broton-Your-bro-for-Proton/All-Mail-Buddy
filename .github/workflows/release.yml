@@ -58,6 +58,7 @@ jobs:
           if [[ "$state" == OPEN ]]; then
             git diff --quiet "$sha" HEAD -- src || { echo "main differs from the candidate"; exit 1; }
           fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "state=$state" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
       - name: Wait for CI on the candidate
@@ -80,7 +81,18 @@ jobs:
         if: steps.run.outputs.state == 'OPEN'
         env:
           HEAD: ${{ steps.run.outputs.head }}
-        run: gh pr merge "$PR" --squash --delete-branch --match-head-commit "$HEAD"
+          SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # main may have moved while CI ran.
+          git fetch -q origin main
+          git diff --quiet "$SHA" FETCH_HEAD -- src || { echo "main differs from the candidate"; exit 1; }
+          if [[ "$(gh pr view "$PR" --json changedFiles --jq .changedFiles)" == 0 ]]; then
+            # Nothing to merge: main already is the candidate.
+            gh pr close "$PR" --delete-branch
+          else
+            gh pr merge "$PR" --squash --delete-branch --match-head-commit "$HEAD"
+          fi
       - name: Publish the tested XPI
         env:
           HEAD: ${{ steps.run.outputs.head }}

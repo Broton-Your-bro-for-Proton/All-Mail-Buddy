@@ -48,7 +48,7 @@ jobs:
           if [[ "${busy}" == 0 ]]; then
             candidates="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
               --json url,headRefName,isCrossRepository,author \
-              --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | startswith("automation/"))) | .url')"
+              --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | test("^automation/(release|thunderbird)-"))) | .url')"
             add 'Candidate ready' "${candidates}"
             add 'Failed run' "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow thunderbird-update.yml --branch main \
               --limit 1 --json status,conclusion,url \
@@ -121,9 +121,9 @@ jobs:
             thunderbird-update and release share one queue: wait for a run you
             started to finish before you start the next one.
 
-            Candidate ready (a PR from automation/release-<version>, opened by
-            thunderbird-update after the e2e suite passed against the current
-            ESR, the newest release and the beta the new cap covers):
+            Candidate ready (a PR from automation/release-<version>-<commit>,
+            opened by thunderbird-update after the e2e suite passed against the
+            current ESR, the newest release and the beta its cap covers):
             1. The PR must change only src/manifest.json, package.json,
                updates.json and README.md. Find its run through the run id in
                the PR body.
@@ -139,34 +139,38 @@ jobs:
                wait for it. It checks every gate, merges and publishes. Never merge
                a candidate PR yourself.
             5. Confirm the release v<version> is public and marked latest.
+            6. When the PR body says the suite failed against a version, the
+               cap stops below it. After the release, fix that breakage as
+               under "Failed run".
             If release.yml stops with "main differs from the candidate", discard
             the candidate.
 
             Discard a candidate: close its PR, delete its branch, then
-            gh workflow run thunderbird-update.yml. The next run of this workflow
-            handles the fresh candidate. Never delete a release, a tag or a
+            gh workflow run thunderbird-update.yml, wait for it and handle the
+            fresh candidate in this run. Never delete a release, a tag or a
             branch whose PR is merged.
 
             Failed run: read gh run view --log-failed and find the root cause.
             For an infrastructure failure, discard the leftover candidate if any,
             or rerun thunderbird-update once. For a real breakage in the add-on on
-            the new Thunderbird, reproduce it on this Windows runner:
+            a new Thunderbird release or beta, reproduce it on this Windows runner:
             node scripts/fetch-thunderbird.mjs <version>, then
             node test/e2e/run.mjs .cache/thunderbird/<version>/core/thunderbird.exe.
-            Fix it with the smallest change on a short-lived branch, and make the
-            suite pass against the new release and against the current ESR
+            Fix it with the smallest change on a short-lived branch outside
+            automation/, and make the suite pass against the current ESR, the
+            newest release and the beta
             (product-details.mozilla.org/1.0/thunderbird_versions.json), plus
             npm test. Open a PR, gh workflow run ci.yml --ref <branch>, wait for
             it to pass and merge the PR with gh pr merge --squash
             --delete-branch --match-head-commit <sha>. Then discard the leftover
-            candidate so a fresh one is built on the fix. Never remove or weaken
-            a check to make a run pass.
+            candidate if any, so a fresh one is built on the fix and released
+            in this run. Never remove or weaken a check to make a run pass.
 
             CI failed on main (the daily run tests main against the current
             ESR, the newest release and the beta): read gh run view
             --log-failed. Rerun it once for an infrastructure failure. A real
-            breakage is fixed as under "Failed run"; the next thunderbird-update
-            run releases the fix.
+            breakage is fixed as under "Failed run", which also releases the
+            fix.
 
             Unsupported Thunderbird (a Thunderbird release or beta is above
             strict_max_version and no candidate PR is open): gh workflow run
@@ -227,7 +231,7 @@ jobs:
           left=""
           candidates="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
             --json url,headRefName,isCrossRepository,author \
-            --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | startswith("automation/"))) | .url')"
+            --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | test("^automation/(release|thunderbird)-"))) | .url')"
           [[ -z "${candidates}" ]] || left+="Candidate still open: ${candidates}"$'\n'
           manifest="$(gh api "repos/${GITHUB_REPOSITORY}/contents/src/manifest.json" --jq '.content' | base64 -d)"
           version="$(jq -er .version <<< "${manifest}")"
