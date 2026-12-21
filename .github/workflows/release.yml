@@ -31,6 +31,7 @@ jobs:
       pull-requests: write # required to merge the candidate PR, never to approve it
       actions: read # required to read the tested run and its XPI
       checks: read # required to wait for CI on the candidate
+      statuses: read # required to read the candidate's status rollup
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ inputs.pr }}
@@ -47,15 +48,34 @@ jobs:
           read -r name conclusion sha < <(gh run view "$RUN_ID" --json workflowName,conclusion,headSha \
             --jq '"\(.workflowName) \(.conclusion) \(.headSha)"')
           [[ "$name" == thunderbird-update && "$conclusion" == success ]] || { echo "Run $RUN_ID is not a green thunderbird-update run"; exit 1; }
-          read -r state head < <(gh pr view "$PR" --json state,headRefOid --jq '"\(.state) \(.headRefOid)"')
+          read -r state head cross author < <(gh pr view "$PR" --json state,headRefOid,isCrossRepository,author \
+            --jq '"\(.state) \(.headRefOid) \(.isCrossRepository) \(.author.login)"')
+          # Only a PR the workflow token opened from this repository.
+          [[ "$cross" == false && "$author" == app/github-actions ]] || { echo "PR $PR is not a candidate"; exit 1; }
           # The candidate commit is the PR head; its parent is the run's checkout.
           [[ "$(git rev-parse "$head^")" == "$sha" ]] || { echo "PR $PR was not built by run $RUN_ID"; exit 1; }
+          # Merging onto a main whose add-on moved on would publish untested code.
+          if [[ "$state" == OPEN ]]; then
+            git diff --quiet "$sha" HEAD -- src || { echo "main differs from the candidate"; exit 1; }
+          fi
           echo "state=$state" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
       - name: Wait for CI on the candidate
         if: steps.run.outputs.state == 'OPEN'
-        # Fails when no check ran: thunderbird-update starts CI on the branch.
-        run: gh pr checks "$PR" --watch --fail-fast --interval 30
+        # thunderbird-update starts CI on the branch. The check job appears only
+        # after the others finished, so wait for it by name.
+        run: |
+          set -euo pipefail
+          for _ in $(seq 120); do
+            bucket="$(gh pr checks "$PR" --json name,bucket --jq '[.[] | select(.name == "check")][0].bucket // ""' || true)"
+            case "$bucket" in
+              pass) exit 0 ;;
+              fail | cancel | skipping) echo "CI did not pass on PR $PR"; exit 1 ;;
+            esac
+            sleep 30
+          done
+          echo "CI did not finish on PR $PR"
+          exit 1
       - name: Merge the candidate
         if: steps.run.outputs.state == 'OPEN'
         env:

@@ -46,7 +46,8 @@ jobs:
             --json status --jq '[.[] | select(.status != "completed")] | length')"
           if [[ "${busy}" == 0 ]]; then
             candidates="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
-              --json url,headRefName --jq '.[] | select(.headRefName | startswith("automation/thunderbird-")) | .url')"
+              --json url,headRefName,isCrossRepository,author \
+              --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | startswith("automation/thunderbird-"))) | .url')"
             add 'Candidate ready' "${candidates}"
             add 'Failed run' "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow thunderbird-update.yml --branch main \
               --limit 1 --json status,conclusion,url \
@@ -59,7 +60,8 @@ jobs:
             # The outcome itself, whatever the intake runs reported: a released
             # Thunderbird the add-on refuses to run on, with no candidate open.
             cap="$(jq -r .browser_specific_settings.gecko.strict_max_version <<< "${manifest}")"
-            latest="$(curl -fsS https://product-details.mozilla.org/1.0/thunderbird_versions.json | jq -r .LATEST_THUNDERBIRD_VERSION)"
+            latest="$(curl -fsS https://product-details.mozilla.org/1.0/thunderbird_versions.json | jq -er .LATEST_THUNDERBIRD_VERSION)"
+            [[ "${latest}" =~ ^[0-9]+\. ]] || { echo "Cannot read the Thunderbird versions"; exit 1; }
             if (( ${latest%%.*} > ${cap%%.*} )) && [[ -z "${candidates}" ]]; then
               report+="Unsupported Thunderbird: ${latest} is out, the add-on stops at ${cap} and no candidate PR is open"$'\n'
             fi
@@ -185,5 +187,42 @@ jobs:
         run: |
           if [[ -s "$RUNNER_TEMP/needs-owner" ]]; then
             echo "Needs the owner."
+            exit 1
+          fi
+
+  # The outcome, whatever the agent concluded: no candidate left open, every
+  # version on main released, no released Thunderbird above the cap. Red here
+  # reaches the owner like a stop.
+  verify:
+    needs: [find, run]
+    if: always() && needs.find.outputs.report != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # required to read the manifest and releases
+      pull-requests: read # required to list candidate PRs
+    steps:
+      - name: Check what still waits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          left=""
+          candidates="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json url,headRefName,isCrossRepository,author \
+            --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | startswith("automation/thunderbird-"))) | .url')"
+          [[ -z "${candidates}" ]] || left+="Candidate still open: ${candidates}"$'\n'
+          manifest="$(gh api "repos/${GITHUB_REPOSITORY}/contents/src/manifest.json" --jq '.content' | base64 -d)"
+          version="$(jq -er .version <<< "${manifest}")"
+          gh release view "v${version}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+            || left+="Unreleased version: ${version}"$'\n'
+          cap="$(jq -er .browser_specific_settings.gecko.strict_max_version <<< "${manifest}")"
+          latest="$(curl -fsS https://product-details.mozilla.org/1.0/thunderbird_versions.json | jq -er .LATEST_THUNDERBIRD_VERSION)"
+          [[ "${latest}" =~ ^[0-9]+\. ]] || { echo "Cannot read the Thunderbird versions"; exit 1; }
+          if (( ${latest%%.*} > ${cap%%.*} )); then
+            left+="Unsupported Thunderbird: ${latest} is out, the add-on stops at ${cap}"$'\n'
+          fi
+          if [[ -n "${left}" ]]; then
+            printf '%s' "${left}"
             exit 1
           fi
