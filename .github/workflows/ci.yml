@@ -1,15 +1,19 @@
 name: CI
 
-# Unit tests and the e2e suite against the current ESR and the newest
-# Thunderbird release the manifest allows. thunderbird-update and the agent
-# run start it with workflow_dispatch on their branches, because a PR opened
-# with the workflow token starts no workflow.
+# Unit tests and the e2e suite against the current ESR, the newest
+# Thunderbird release the manifest allows and the beta it covers. Runs daily on
+# main, so a new beta or release that breaks the add-on turns it red for the
+# agent run. thunderbird-update and the agent run start it with
+# workflow_dispatch on their branches, because a PR opened with the workflow
+# token starts no workflow.
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '47 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -50,6 +54,11 @@ jobs:
       - name: e2e against the current ESR
         env:
           TB: ${{ steps.tb.outputs.esr }}
+        run: node scripts/fetch-thunderbird.mjs "$TB" && node test/e2e/run.mjs ".cache/thunderbird/$TB/core/thunderbird.exe"
+      - name: e2e against the beta
+        if: steps.tb.outputs.beta != ''
+        env:
+          TB: ${{ steps.tb.outputs.beta }}
         run: node scripts/fetch-thunderbird.mjs "$TB" && node test/e2e/run.mjs ".cache/thunderbird/$TB/core/thunderbird.exe"
 
   # The only required status check. Add every new job to "needs" and to the
