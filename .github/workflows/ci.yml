@@ -1,15 +1,19 @@
 name: CI
 
-# Unit tests and the e2e suite against the current ESR and the newest
-# Thunderbird release the manifest allows. thunderbird-update and the agent
-# run start it with workflow_dispatch on their branches, because a PR opened
-# with the workflow token starts no workflow.
+# Unit tests and the e2e suite against the current ESR, the newest
+# Thunderbird release the manifest allows and the beta it covers. Runs daily on
+# main, so a new beta or release that breaks the add-on turns it red for the
+# agent run. thunderbird-update and the agent run start it with
+# workflow_dispatch on their branches, because a PR opened with the workflow
+# token starts no workflow.
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '47 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -51,6 +55,11 @@ jobs:
         env:
           TB: ${{ steps.tb.outputs.esr }}
         run: node scripts/fetch-thunderbird.mjs "$TB" && node test/e2e/run.mjs ".cache/thunderbird/$TB/core/thunderbird.exe"
+      - name: e2e against the beta
+        if: steps.tb.outputs.beta != ''
+        env:
+          TB: ${{ steps.tb.outputs.beta }}
+        run: node scripts/fetch-thunderbird.mjs "$TB" && node test/e2e/run.mjs ".cache/thunderbird/$TB/core/thunderbird.exe"
 
   # The only required status check. Add every new job to "needs" and to the
   # test below, so the ruleset never has to change.
@@ -60,6 +69,20 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
+    permissions:
+      statuses: write # required to report a dispatched run on its commit
     steps:
       - name: Require all jobs to succeed
+        id: result
         run: test "${{ needs.test.result }}" = "success" && test "${{ needs.e2e.result }}" = "success"
+      # A PR lists the checks of pull_request and push runs only. A dispatched
+      # run (a candidate, an agent fix) reports as the commit status "check",
+      # which the PR lists and the required check accepts.
+      - name: Report on the commit
+        if: ${{ always() && github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ steps.result.outcome == 'success' && 'success' || 'failure' }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}" -f state="${STATE}" -f context=check \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"

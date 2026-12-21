@@ -1,9 +1,10 @@
 name: update-agent
 
 # Runs a coding agent once a day when something waits: a candidate PR from
-# thunderbird-update, a failed thunderbird-update run, a version on main
-# without a release, or a released Thunderbird above strict_max_version
-# without a candidate. The agent repairs and releases through release.yml.
+# thunderbird-update, a failed thunderbird-update run, a failed CI run on
+# main, a version on main without a release, or a Thunderbird release or beta
+# above strict_max_version without a candidate. The agent repairs and
+# releases through release.yml.
 # Uses the CLAUDE_CODE_OAUTH_TOKEN secret. Pause with UPDATE_AGENT=false.
 # When it cannot finish, the run ends red with "Needs the owner."
 
@@ -47,23 +48,30 @@ jobs:
           if [[ "${busy}" == 0 ]]; then
             candidates="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
               --json url,headRefName,isCrossRepository,author \
-              --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | startswith("automation/thunderbird-"))) | .url')"
+              --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | test("^automation/(release|thunderbird)-"))) | .url')"
             add 'Candidate ready' "${candidates}"
             add 'Failed run' "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow thunderbird-update.yml --branch main \
               --limit 1 --json status,conclusion,url \
               --jq '.[] | select(.status == "completed" and .conclusion != "success") | .url')"
+            add 'CI failed on main' "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+              --limit 1 --json status,conclusion,url \
+              --jq '.[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "cancelled") | .url')"
             manifest="$(gh api "repos/${GITHUB_REPOSITORY}/contents/src/manifest.json" --jq '.content' | base64 -d)"
             version="$(jq -r .version <<< "${manifest}")"
             if ! gh release view "v${version}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               report+="Unreleased version: ${version} is on main without a release"$'\n'
             fi
-            # The outcome itself, whatever the intake runs reported: a released
-            # Thunderbird the add-on refuses to run on, with no candidate open.
+            # The outcome itself, whatever the intake runs reported: a
+            # Thunderbird release or beta above the cap, with no candidate open.
+            # The beta comes weeks before the release, so this is the warning.
             cap="$(jq -r .browser_specific_settings.gecko.strict_max_version <<< "${manifest}")"
-            latest="$(curl -fsS https://product-details.mozilla.org/1.0/thunderbird_versions.json | jq -er .LATEST_THUNDERBIRD_VERSION)"
-            [[ "${latest}" =~ ^[0-9]+\. ]] || { echo "Cannot read the Thunderbird versions"; exit 1; }
-            if (( ${latest%%.*} > ${cap%%.*} )) && [[ -z "${candidates}" ]]; then
-              report+="Unsupported Thunderbird: ${latest} is out, the add-on stops at ${cap} and no candidate PR is open"$'\n'
+            read -r latest beta < <(curl -fsS https://product-details.mozilla.org/1.0/thunderbird_versions.json \
+              | jq -er '"\(.LATEST_THUNDERBIRD_VERSION) \(.LATEST_THUNDERBIRD_DEVEL_VERSION)"')
+            [[ "${latest}" =~ ^[0-9]+\. && "${beta}" =~ ^[0-9]+\. ]] || { echo "Cannot read the Thunderbird versions"; exit 1; }
+            newest="${latest}"
+            if (( ${beta%%.*} > ${latest%%.*} )); then newest="${beta}"; fi
+            if (( ${newest%%.*} > ${cap%%.*} )) && [[ -z "${candidates}" ]]; then
+              report+="Unsupported Thunderbird: ${newest} is out, the add-on stops at ${cap} and no candidate PR is open"$'\n'
             fi
           fi
           {
@@ -113,47 +121,62 @@ jobs:
             thunderbird-update and release share one queue: wait for a run you
             started to finish before you start the next one.
 
-            Candidate ready (a PR from automation/thunderbird-<major>, opened by
-            thunderbird-update after the e2e suite passed against the new
-            Thunderbird and the current ESR):
+            Candidate ready (a PR from automation/release-<version>-<commit>,
+            opened by thunderbird-update after the e2e suite passed against the
+            current ESR, the newest release and the beta its cap covers):
             1. The PR must change only src/manifest.json, package.json,
                updates.json and README.md. Find its run through the run id in
                the PR body.
-            2. Read the Thunderbird release notes of the new version for changes
-               to the mail front end, the folder pane, the thread pane, the quick
-               filter bar, message moves and deletes, and Experiment APIs. When
-               they announce a change the e2e suite does not cover, add that check
-               first as described under "Failed run".
+            2. When the PR raises strict_max_version, read the Thunderbird
+               release notes of that version (the beta notes for a beta) for
+               changes to the mail front end, the folder pane, the thread
+               pane, the quick filter bar, message moves and deletes, and
+               Experiment APIs. When they announce a change the e2e suite does
+               not cover, add that check first as described under "Failed run".
             3. The PR needs a green ci run on its branch. When there is none,
                gh workflow run ci.yml --ref <branch> and wait for it.
             4. gh workflow run release.yml -f pr=<number> -f run_id=<run id> and
                wait for it. It checks every gate, merges and publishes. Never merge
                a candidate PR yourself.
             5. Confirm the release v<version> is public and marked latest.
+            6. When the PR body says the suite failed against a version, the
+               cap stops below it. After the release, fix that breakage as
+               under "Failed run".
             If release.yml stops with "main differs from the candidate", discard
             the candidate.
 
             Discard a candidate: close its PR, delete its branch, then
-            gh workflow run thunderbird-update.yml. The next run of this workflow
-            handles the fresh candidate. Never delete a release, a tag or a
+            gh workflow run thunderbird-update.yml, wait for it and handle the
+            fresh candidate in this run. Never delete a release, a tag or a
             branch whose PR is merged.
 
             Failed run: read gh run view --log-failed and find the root cause.
             For an infrastructure failure, discard the leftover candidate if any,
             or rerun thunderbird-update once. For a real breakage in the add-on on
-            the new Thunderbird, reproduce it on this Windows runner:
+            a new Thunderbird release or beta, reproduce it on this Windows runner:
             node scripts/fetch-thunderbird.mjs <version>, then
             node test/e2e/run.mjs .cache/thunderbird/<version>/core/thunderbird.exe.
-            Fix it with the smallest change on a short-lived branch, and make the
-            suite pass against the new release and against the current ESR
+            Fix it with the smallest change on a short-lived branch outside
+            automation/, and make the suite pass against the current ESR, the
+            newest release and the beta
             (product-details.mozilla.org/1.0/thunderbird_versions.json), plus
             npm test. Open a PR, gh workflow run ci.yml --ref <branch>, wait for
             it to pass and merge the PR with gh pr merge --squash
             --delete-branch --match-head-commit <sha>. Then discard the leftover
-            candidate so a fresh one is built on the fix. Never remove or weaken
-            a check to make a run pass.
+            candidate if any, so a fresh one is built on the fix and released
+            in this run. Never remove or weaken a check to make a run pass.
 
-            Unsupported Thunderbird (a released Thunderbird is above
+            CI failed on main (the daily run tests main against the current
+            ESR, the newest release and the beta): read gh run view
+            --log-failed. Rerun it once for an infrastructure failure. A real
+            breakage is fixed as under "Failed run", which also releases the
+            fix. When you cannot fix it in this run, lower strict_max_version
+            below the failing major in a PR, merge it the same way, and
+            discard the leftover candidate if any: the fresh candidate releases
+            the lower cap, so users there get a disabled add-on instead of a
+            broken one.
+
+            Unsupported Thunderbird (a Thunderbird release or beta is above
             strict_max_version and no candidate PR is open): gh workflow run
             thunderbird-update.yml and wait for it. When it opened a candidate
             PR, handle it as under "Candidate ready" in this run. When it
@@ -162,7 +185,9 @@ jobs:
 
             Unreleased version (main carries a version with no release): if a
             merged candidate PR and its run exist, rerun release.yml with the same
-            inputs. Otherwise stop as described under Rules.
+            inputs. If a candidate PR is open, handling it releases the version.
+            Otherwise gh workflow run thunderbird-update.yml, wait for it and
+            handle the candidate it opens in this run.
 
             Rules:
             - American English in everything you write to the repository or
@@ -191,8 +216,8 @@ jobs:
           fi
 
   # The outcome, whatever the agent concluded: no candidate left open, every
-  # version on main released, no released Thunderbird above the cap. Red here
-  # reaches the owner like a stop.
+  # version on main released, no Thunderbird release or beta above the cap.
+  # Red here reaches the owner like a stop.
   verify:
     needs: [find, run]
     if: always() && needs.find.outputs.report != ''
@@ -210,18 +235,21 @@ jobs:
           left=""
           candidates="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
             --json url,headRefName,isCrossRepository,author \
-            --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | startswith("automation/thunderbird-"))) | .url')"
+            --jq '.[] | select((.isCrossRepository | not) and .author.login == "app/github-actions" and (.headRefName | test("^automation/(release|thunderbird)-"))) | .url')"
           [[ -z "${candidates}" ]] || left+="Candidate still open: ${candidates}"$'\n'
           manifest="$(gh api "repos/${GITHUB_REPOSITORY}/contents/src/manifest.json" --jq '.content' | base64 -d)"
           version="$(jq -er .version <<< "${manifest}")"
           gh release view "v${version}" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
             || left+="Unreleased version: ${version}"$'\n'
           cap="$(jq -er .browser_specific_settings.gecko.strict_max_version <<< "${manifest}")"
-          latest="$(curl -fsS https://product-details.mozilla.org/1.0/thunderbird_versions.json | jq -er .LATEST_THUNDERBIRD_VERSION)"
-          [[ "${latest}" =~ ^[0-9]+\. ]] || { echo "Cannot read the Thunderbird versions"; exit 1; }
-          if (( ${latest%%.*} > ${cap%%.*} )); then
-            left+="Unsupported Thunderbird: ${latest} is out, the add-on stops at ${cap}"$'\n'
-          fi
+          read -r latest beta < <(curl -fsS https://product-details.mozilla.org/1.0/thunderbird_versions.json \
+            | jq -er '"\(.LATEST_THUNDERBIRD_VERSION) \(.LATEST_THUNDERBIRD_DEVEL_VERSION)"')
+          [[ "${latest}" =~ ^[0-9]+\. && "${beta}" =~ ^[0-9]+\. ]] || { echo "Cannot read the Thunderbird versions"; exit 1; }
+          for v in "${latest}" "${beta}"; do
+            if (( ${v%%.*} > ${cap%%.*} )); then
+              left+="Unsupported Thunderbird: ${v} is out, the add-on stops at ${cap}"$'\n'
+            fi
+          done
           if [[ -n "${left}" ]]; then
             printf '%s' "${left}"
             exit 1
