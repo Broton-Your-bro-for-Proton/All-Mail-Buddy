@@ -170,7 +170,11 @@ jobs:
             ESR, the newest release and the beta): read gh run view
             --log-failed. Rerun it once for an infrastructure failure. A real
             breakage is fixed as under "Failed run", which also releases the
-            fix.
+            fix. When you cannot fix it in this run, lower strict_max_version
+            below the failing major in a PR, merge it the same way, and
+            discard the leftover candidate if any: the fresh candidate releases
+            the lower cap, so users there get a disabled add-on instead of a
+            broken one.
 
             Unsupported Thunderbird (a Thunderbird release or beta is above
             strict_max_version and no candidate PR is open): gh workflow run
