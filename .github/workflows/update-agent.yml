@@ -84,8 +84,11 @@ jobs:
   run:
     needs: find
     if: needs.find.outputs.report != ''
-    runs-on: windows-latest
-    timeout-minutes: 120
+    # Linux: the action cannot install Claude Code on Windows. The e2e suite
+    # runs on Windows in CI, which the agent starts on its branches.
+    runs-on: ubuntu-latest
+    # A fix with its CI runs, the intake, the candidate's CI and release.yml.
+    timeout-minutes: 330
     permissions:
       contents: write # required to push fix branches and delete discarded candidates
       pull-requests: write # required to open and merge fix PRs
@@ -153,15 +156,14 @@ jobs:
             Failed run: read gh run view --log-failed and find the root cause.
             For an infrastructure failure, discard the leftover candidate if any,
             or rerun thunderbird-update once. For a real breakage in the add-on on
-            a new Thunderbird release or beta, reproduce it on this Windows runner:
-            node scripts/fetch-thunderbird.mjs <version>, then
-            node test/e2e/run.mjs .cache/thunderbird/<version>/core/thunderbird.exe.
-            Fix it with the smallest change on a short-lived branch outside
-            automation/, and make the suite pass against the current ESR, the
-            newest release and the beta
-            (product-details.mozilla.org/1.0/thunderbird_versions.json), plus
-            npm test. Open a PR, gh workflow run ci.yml --ref <branch>, wait for
-            it to pass and merge the PR with gh pr merge --squash
+            a new Thunderbird release or beta, read the failing e2e checks in
+            the log. The e2e suite needs Windows and this runner is Linux, so
+            test through CI: push the smallest fix to a short-lived branch
+            outside automation/, gh workflow run ci.yml --ref <branch> and read
+            its result. CI tests the current ESR and the newest release and
+            beta that strict_max_version covers; to test a beta above it, raise
+            strict_max_version on the branch. Repeat until CI passes, and npm
+            test passes here. Open a PR and merge it with gh pr merge --squash
             --delete-branch --match-head-commit <sha>. Then discard the leftover
             candidate if any, so a fresh one is built on the fix and released
             in this run. Never remove or weaken a check to make a run pass.
